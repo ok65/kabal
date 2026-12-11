@@ -1,0 +1,781 @@
+"""Interactive desktop editor for point-to-point cable drawings."""
+
+import json
+import tkinter as tk
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from cable_project import (
+    CONNECTION_FIELDS, DEFAULT_PAGE, ORIENTATIONS, SECTION_FIELDS, SECTION_NAMES, UNITS,
+    bundle_lookup, new_bundle, new_end, new_node, new_section,
+    next_bundle_id, next_end_id, next_node_id, parse_project,
+)
+from dialog_position import centered_native
+from drawing import (
+    END_HEADER, END_MARGIN, NODE_DIAMETER, TITLE_SIZE, WIDTH,
+    export_svg, preview_font, render_preview, title_edit_height,
+)
+
+
+FIELD_SUGGESTIONS = {
+    "connector": (
+        "M8", "M12", "RJ45", "USB-A", "USB-C", "BNC", "DE-9 (DB9)",
+        "JST-XH", "Molex KK", "IDC ribbon", "Ferrule", "Ring terminal", "Flying leads",
+    ),
+    "jacket": ("PVC", "PUR", "TPE", "PE", "FEP", "PTFE", "LSZH", "Silicone"),
+    "gauge": (
+        "0.14 mm²", "0.25 mm²", "0.34 mm²", "0.5 mm²", "0.75 mm²", "1 mm²", "1.5 mm²", "2.5 mm²",
+        "30 AWG", "28 AWG", "26 AWG", "24 AWG", "22 AWG", "20 AWG", "18 AWG", "16 AWG", "14 AWG", "12 AWG",
+    ),
+    "color": ("Black", "White", "Grey", "Brown", "Red", "Orange", "Yellow", "Green", "Blue", "Violet", "Pink"),
+}
+
+
+@dataclass
+class PointDrag:
+    section: int
+    point: dict
+    pointer: tuple[float, float]
+    position: tuple[int, int]
+    scale: tuple[float, float]
+    width: int
+    moved: bool = False
+
+
+class CableEditor(ttk.Frame):
+    def __init__(self, root):
+        super().__init__(root, padding=14)
+        self.root = root
+        self.pack(fill="both", expand=True)
+        self.path = None
+        self.saved = ""
+        self.project = {}
+        self.hit_boxes = []
+        self.hovered_break = None
+        self.active_table = None
+        self.cell = None
+        self.drag = None
+        self.status = tk.StringVar()
+
+        root.geometry("1080x760")
+        root.minsize(670, 490)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Control-s>", lambda event: self.save())
+        root.bind("<Control-o>", lambda event: self.open_project())
+        self.page_choice = tk.StringVar()
+
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", pady=(0, 10))
+        for label, command in (
+            ("New", self.new_project), ("Open…", self.open_project), ("Save", self.save),
+            ("Save as…", lambda: self.save(save_as=True)), ("Add connection", self.add_connection),
+        ):
+            ttk.Button(toolbar, text=label, command=command).pack(side="left", padx=(0, 6))
+        self.add_button = ttk.Menubutton(toolbar, text="Add section")
+        self.add_button.configure(menu=self.section_menu(self.add_button))
+        self.add_button.pack(side="left")
+        ttk.Button(toolbar, text="Export SVG…", command=self.export).pack(side="right")
+        page_control = ttk.Frame(toolbar)
+        page_control.pack(side="right", padx=(8, 12))
+        ttk.Label(page_control, text="Page").pack(side="left", padx=(0, 5))
+        page_selector = ttk.Combobox(
+            page_control, textvariable=self.page_choice, state="readonly", width=14,
+            values=[f"{size} {orientation.title()}" for size in ("A3", "A4", "A5")
+                    for orientation in ORIENTATIONS],
+        )
+        page_selector.pack(side="left")
+        page_selector.bind("<<ComboboxSelected>>", lambda event: self.change_page())
+        toolbar.bind("<Configure>", lambda event: root.minsize(max(670, toolbar.winfo_reqwidth() + 28), 490))
+
+        panel = ttk.Frame(self)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(panel, background="#e5ebf1", highlightthickness=0)
+        vertical = ttk.Scrollbar(panel, orient="vertical", command=self.canvas.yview)
+        horizontal = ttk.Scrollbar(panel, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.canvas.bind("<Configure>", lambda event: self.resize_preview())
+        self.canvas.bind("<Button-1>", self.click)
+        self.canvas.bind("<B1-Motion>", self.move_point)
+        self.canvas.bind("<ButtonRelease-1>", self.finish_drag)
+        self.canvas.bind("<Motion>", self.update_cursor)
+        self.canvas.bind("<Leave>", lambda event: self.highlight_break(None))
+        self.canvas.bind("<Double-Button-1>", self.double_click)
+        self.canvas.bind("<Button-3>", self.context_menu)
+        self.canvas.bind("<MouseWheel>", self.wheel)
+        self.canvas.bind("<Button-4>", lambda event: self.canvas.yview_scroll(-1, "units"))
+        self.canvas.bind("<Button-5>", lambda event: self.canvas.yview_scroll(1, "units"))
+        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        self.load(self.blank_project())
+
+    @staticmethod
+    def blank_project():
+        return {
+            "page": DEFAULT_PAGE.copy(),
+            "sections": [new_section(kind) for kind in ("title", "cable", "pinout")],
+        }
+
+    def change_page(self):
+        self.commit_cell()
+        self.drag = None
+        size, orientation = self.page_choice.get().split()
+        self.project["page"] = {"size": size, "orientation": orientation.lower()}
+        self.redraw()
+
+    @property
+    def sections(self):
+        return self.project["sections"]
+
+    def redraw(self):
+        self.hit_boxes = render_preview(self.canvas, self.project)
+        self.hovered_break = None
+
+    def resize_preview(self):
+        if self.drag is not None:
+            return
+        if self.cell is None:
+            self.redraw()
+            return
+        index, row, field, _, _ = self.cell
+        old_y = self.canvas.coords("cell_editor")[1] - 1
+        fragments = self.cell_fragments(index, row, field)
+        active = min(range(len(fragments)), key=lambda i: abs(fragments[i][1] - old_y))
+        self.redraw()
+        self.place_editor(self.cell_fragments(index, row, field)[active])
+
+    def canvas_point(self, event):
+        x = self.canvas.canvasx(event.x_root - self.canvas.winfo_rootx())
+        y = self.canvas.canvasy(event.y_root - self.canvas.winfo_rooty())
+        return x, y
+
+    def hit(self, event):
+        x, y = self.canvas_point(event)
+        for box in reversed(self.hit_boxes):
+            if box[3] <= x < box[5] and box[4] <= y < box[6]:
+                return box[:3]
+        return None, None, None
+
+    def click(self, event):
+        index, row, field = self.hit(event)
+        if row is not None or self.is_inline_field(field):
+            self.start_cell(index, row, field, near=self.canvas_point(event)[1])
+        else:
+            self.commit_cell()
+            if self.is_point_handle(field):
+                self.start_drag(index, field, event)
+            if index is not None and self.sections[index]["type"] == "pinout":
+                self.active_table = index
+            self.canvas.focus_set()
+
+    def double_click(self, event):
+        index, row, field = self.hit(event)
+        if index is not None and row is None:
+            kind = self.sections[index]["type"]
+            if kind in SECTION_FIELDS:
+                if self.cell is None:
+                    field = field if self.is_inline_field(field) else self.first_section_field(kind)
+                    self.start_cell(index, None, field, near=self.canvas_point(event)[1])
+            elif kind == "pinout" and not self.sections[index]["connections"]:
+                self.add_connection(index)
+
+    def cell_fragments(self, index, row, field):
+        return [box[3:] for box in self.hit_boxes if box[:3] == (index, row, field)]
+
+    def cell_bounds(self, index, row, field, near=None):
+        matches = self.cell_fragments(index, row, field)
+        if near is None:
+            return matches[0] if matches else None
+        return min(matches, key=lambda box: abs((box[1] + box[3]) / 2 - near), default=None)
+
+    @staticmethod
+    def is_point_handle(field):
+        return field is not None and field.startswith(("end:", "node:")) and field.count(":") == 1
+
+    def update_cursor(self, event):
+        index, row, field = self.hit(event)
+        bounds = self.cell_bounds(index, None, field) if field == "section_break" and self.drag is None else None
+        self.highlight_break(bounds)
+        if self.drag or self.is_point_handle(field):
+            cursor = "fleur"
+        elif field == "section_break":
+            cursor = "hand2"
+        elif row is not None or self.is_inline_field(field):
+            cursor = "xterm"
+        else:
+            cursor = ""
+        if self.canvas.cget("cursor") != cursor:
+            self.canvas.configure(cursor=cursor)
+
+    def highlight_break(self, bounds):
+        if bounds == self.hovered_break:
+            return
+        self.canvas.delete("break_highlight")
+        self.hovered_break = bounds
+        if bounds is not None:
+            x1, y1, x2, y2 = bounds
+            y = (y1 + y2) / 2
+            self.canvas.create_line(x1, y, x2, y, fill="#1769aa", width=3, tags="break_highlight")
+
+    def point_layout(self, index, field):
+        left, top, right, _ = self.cell_bounds(index, None, "network")
+        x, y, x2, y2 = self.cell_bounds(index, None, field)
+        handle_height = NODE_DIAMETER if field.startswith("node:") else END_HEADER
+        x_scale, y_scale = (right - left) / WIDTH, (y2 - y) / handle_height
+        position = round((x - left) / x_scale), round((y - top) / y_scale)
+        return position, (x_scale, y_scale), round((x2 - x) / x_scale)
+
+    def keep_point_positions(self, index):
+        section = self.sections[index]
+        for kind in ("end", "node"):
+            for point in section[f"{kind}s"]:
+                if point["position"] is None:
+                    position, _, _ = self.point_layout(index, f"{kind}:{point['id']}")
+                    point["position"] = list(position)
+
+    def start_drag(self, index, field, event):
+        kind, identifier = field.split(":")
+        point = next(point for point in self.sections[index][f"{kind}s"] if point["id"] == identifier)
+        position, scale, width = self.point_layout(index, field)
+        self.drag = PointDrag(index, point, self.canvas_point(event), position, scale, width)
+
+    def move_point(self, event):
+        drag = self.drag
+        if drag is None:
+            return
+        x, y = self.canvas_point(event)
+        dx, dy = x - drag.pointer[0], y - drag.pointer[1]
+        if not drag.moved:
+            if max(abs(dx), abs(dy)) < 4:
+                return
+            self.keep_point_positions(drag.section)
+            drag.moved = True
+        x_scale, y_scale = drag.scale
+        new_x = round(drag.position[0] + dx / x_scale)
+        new_y = round(drag.position[1] + dy / y_scale)
+        position = [max(END_MARGIN, min(WIDTH - END_MARGIN - drag.width, new_x)), max(0, new_y)]
+        if drag.point["position"] != position:
+            drag.point["position"] = position
+            self.redraw()
+
+    def finish_drag(self, event):
+        if self.drag is not None:
+            self.move_point(event)
+            self.drag = None
+            self.redraw()
+            self.update_cursor(event)
+
+    @staticmethod
+    def is_inline_field(field):
+        return field is not None and (field.startswith("section:") or field.count(":") == 2)
+
+    @staticmethod
+    def first_section_field(kind):
+        return f"section:{next(iter(SECTION_FIELDS[kind]))}"
+
+    def editable_record(self, index, row, field):
+        section = self.sections[index]
+        if row is not None:
+            return section["connections"][row], field
+        if field.startswith("section:"):
+            return section, field.split(":")[1]
+        kind, identifier, key = field.split(":")
+        records = section["ends"] if kind == "end" else section["bundles"]
+        return next(record for record in records if record["id"] == identifier), key
+
+    def place_editor(self, bounds):
+        index, _, field, editor, _ = self.cell
+        x1, y1, x2, y2 = bounds
+        if field == "section:title":
+            title = self.sections[index]["title"]
+            editor.configure(font=preview_font((y2 - y1) / title_edit_height(title), TITLE_SIZE, bold=True))
+            y2 = max(y2, y1 + editor.winfo_reqheight() + 2)
+        elif field == "section:notes":
+            y2 = y1 + min(max(110, y2 - y1), self.canvas.winfo_height() - 12)
+        width, height = max(1, x2 - x1 - 2), max(1, y2 - y1 - 2)
+        if self.canvas.find_withtag("cell_editor"):
+            self.canvas.coords("cell_editor", x1 + 1, y1 + 1)
+            self.canvas.itemconfigure("cell_editor", width=width, height=height)
+        else:
+            self.canvas.create_window(x1 + 1, y1 + 1, window=editor, anchor="nw",
+                                      width=width, height=height, tags="cell_editor")
+        self.reveal(y1, y2)
+        self.reveal(x1, x2, horizontal=True)
+
+    def reveal(self, start, end, horizontal=False):
+        _, _, width, height = map(float, self.canvas.cget("scrollregion").split())
+        if horizontal:
+            offset, viewport, extent = self.canvas.canvasx(0), self.canvas.winfo_width(), width
+            move = self.canvas.xview_moveto
+        else:
+            offset, viewport, extent = self.canvas.canvasy(0), self.canvas.winfo_height(), height
+            move = self.canvas.yview_moveto
+        if start < offset:
+            move(start / extent)
+        elif end > offset + viewport:
+            move(min(start, end - viewport + 10) / extent)
+
+    def start_cell(self, index, row, field, near=None):
+        self.commit_cell()
+        bounds = self.cell_bounds(index, row, field, near)
+        if bounds is None:
+            return
+        if row is not None:
+            self.active_table = index
+        record, key = self.editable_record(index, row, field)
+        multiline = field == "section:notes"
+        if multiline:
+            value = None
+            editor = tk.Text(self.canvas, wrap="word", undo=True, padx=5, pady=4)
+            editor.insert("1.0", record[key])
+            editor.mark_set("insert", "end-1c")
+            editor.bind("<FocusOut>", lambda event: self.commit_cell())
+            editor.bind("<Control-Return>", lambda event: self.end_edit(apply=True))
+        elif key in ("bundle", "unit") or key in FIELD_SUGGESTIONS:
+            value = tk.StringVar(value="Unassigned" if key == "bundle" and not record[key] else record[key])
+            if key == "bundle":
+                choices = ("Unassigned", *bundle_lookup(self.sections))
+            elif key == "unit":
+                choices = UNITS
+            else:
+                choices = FIELD_SUGGESTIONS[key]
+            editor = ttk.Combobox(self.canvas, textvariable=value, values=choices,
+                                  state="normal" if key in FIELD_SUGGESTIONS else "readonly")
+            editor.bind("<<ComboboxSelected>>", lambda event: self.commit_cell())
+        else:
+            value = tk.StringVar(value=record[key])
+            editor = ttk.Entry(self.canvas, textvariable=value)
+            editor.bind("<FocusOut>", lambda event: self.commit_cell())
+        self.cell = index, row, field, editor, value
+        self.place_editor(bounds)
+        editor.bind("<Button-3>", self.context_menu)
+        editor.bind("<Escape>", lambda event: self.end_edit(apply=False))
+        editor.bind("<Tab>", lambda event: self.advance_cell())
+        editor.bind("<Shift-Tab>", lambda event: self.advance_cell(backward=True))
+        editor.focus_set()
+        if not multiline:
+            editor.bind("<MouseWheel>", self.wheel)
+            editor.bind("<Return>", lambda event: self.advance_cell(vertical=True))
+            editor.selection_range(0, "end")
+
+    def end_edit(self, apply):
+        if self.cell is not None:
+            index, row, field, editor, value = self.cell
+            self.cell = None
+            if apply:
+                record, key = self.editable_record(index, row, field)
+                text = (editor.get("1.0", "end-1c") if value is None else value.get()).strip()
+                record[key] = "" if key == "bundle" and text == "Unassigned" else text
+            self.canvas.delete("cell_editor")
+            editor.destroy()
+            self.redraw()
+        return "break"
+
+    def commit_cell(self):
+        self.end_edit(apply=True)
+
+    def advance_cell(self, vertical=False, backward=False):
+        index, row, field, _, _ = self.cell
+        if row is None:
+            fields = list(dict.fromkeys(
+                box[2] for box in self.hit_boxes if box[0] == index and self.is_inline_field(box[2])
+            ))
+            position = fields.index(field) + (-1 if backward else 1)
+            if not vertical and 0 <= position < len(fields):
+                self.start_cell(index, None, fields[position])
+            else:
+                self.commit_cell()
+            return "break"
+        count = len(self.sections[index]["connections"])
+        if vertical:
+            if row + 1 < count:
+                self.start_cell(index, row + 1, field)
+            else:
+                self.commit_cell()
+        else:
+            position = row * len(CONNECTION_FIELDS) + CONNECTION_FIELDS.index(field) + (-1 if backward else 1)
+            if 0 <= position < count * len(CONNECTION_FIELDS):
+                next_row, column = divmod(position, len(CONNECTION_FIELDS))
+                self.start_cell(index, next_row, CONNECTION_FIELDS[column])
+            else:
+                self.commit_cell()
+        return "break"
+
+    def wheel(self, event):
+        self.canvas.yview_scroll(-(1 if event.delta > 0 else -1) * max(1, abs(event.delta) // 120),
+                                 "units")
+
+    def section_menu(self, parent, after=None):
+        menu = tk.Menu(parent, tearoff=False)
+        for kind, label in SECTION_NAMES.items():
+            menu.add_command(label=label, command=lambda kind=kind: self.add_section(kind, after))
+        return menu
+
+    def context_menu(self, event):
+        index, row, field = self.hit(event)
+        self.commit_cell()
+        menu = tk.Menu(self.canvas, tearoff=False)
+        if field == "section_break":
+            self.highlight_break(self.cell_bounds(index, None, field))
+            menu.add_cascade(label="Add section", menu=self.section_menu(menu, index))
+        elif index is not None:
+            kind = self.sections[index]["type"]
+            if kind in SECTION_FIELDS:
+                y = self.canvas_point(event)[1]
+                menu.add_command(label=f"Edit {SECTION_NAMES[kind].lower()}…",
+                                 command=lambda: self.start_cell(index, None, self.first_section_field(kind), near=y))
+                if kind == "notes":
+                    menu.add_command(label="Rename notes title…",
+                                     command=lambda: self.start_cell(index, None, "section:notes_title", near=y))
+            if kind == "cable":
+                self.cable_actions(menu, index, field)
+            if kind == "pinout":
+                self.active_table = index
+                menu.add_command(label="Add connection", command=lambda: self.add_connection(index, row))
+                quantities = tk.Menu(menu, tearoff=False)
+                for count in range(2, 11):
+                    quantities.add_command(label=str(count),
+                                           command=lambda count=count: self.add_connection(index, row, count=count))
+                menu.add_cascade(label="Add connections", menu=quantities)
+                if row is not None:
+                    menu.add_command(label="Remove connection", command=lambda: self.remove_connection(index, row))
+                if self.sections[index]["connections"]:
+                    menu.add_command(label="Group connections by wire bundle",
+                                     command=lambda: self.group_connections(index))
+            menu.add_command(label="Move section up", state="normal" if index else "disabled",
+                             command=lambda: self.move_section(index, -1))
+            menu.add_command(label="Move section down",
+                             state="normal" if index < len(self.sections) - 1 else "disabled",
+                             command=lambda: self.move_section(index, 1))
+            menu.add_command(label="Remove section…", command=lambda: self.remove_section(index))
+        else:
+            menu.destroy()
+            return
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def cable_actions(self, menu, index, field):
+        kind, _, identifier = (field or "").partition(":")
+        identifier = identifier.split(":")[0]
+        start = identifier if kind in ("end", "node") else None
+        menu.add_command(label="Add connector", command=lambda: self.add_cable_point(index, "end"))
+        menu.add_command(label="Add node", command=lambda: self.add_cable_point(index, "node"))
+        section = self.sections[index]
+        if len(section["ends"]) + len(section["nodes"]) >= 2:
+            menu.add_command(label="Add wire bundle…", command=lambda: self.edit_bundle(index, start=start))
+        if start:
+            name = "connector" if kind == "end" else "node"
+            menu.add_command(label=f"Remove {name} {start}…",
+                             command=lambda: self.remove_cable_component(index, kind, start))
+        elif kind == "bundle":
+            menu.add_command(label=f"Change wire bundle {identifier} routing…",
+                             command=lambda: self.edit_bundle(index, identifier))
+            menu.add_command(label=f"Remove wire bundle {identifier}",
+                             command=lambda: self.remove_cable_component(index, "bundle", identifier))
+        if kind != "bundle" and section["bundles"]:
+            bundles = tk.Menu(menu, tearoff=False)
+            for bundle in section["bundles"]:
+                name = bundle["id"]
+                bundles.add_command(
+                    label=f"{name} ({bundle['from']} → {bundle['to']})",
+                    command=lambda name=name: self.remove_cable_component(index, "bundle", name),
+                )
+            menu.add_cascade(label="Remove wire bundle", menu=bundles)
+
+    def topology_dialog(self, title, choices, submit, note=None):
+        dialog = tk.Toplevel(self.root, padx=16, pady=14)
+        dialog.withdraw()
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.columnconfigure(1, weight=1)
+        values = []
+        selectors = []
+        for row, (label, options, initial) in enumerate(choices):
+            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=5)
+            value = tk.StringVar(value=initial)
+            selector = ttk.Combobox(dialog, textvariable=value, values=options, state="readonly")
+            selector.grid(row=row, column=1, sticky="ew", pady=5)
+            selectors.append(selector)
+            values.append(value)
+        if note:
+            ttk.Label(dialog, text=note, wraplength=350).grid(
+                row=len(choices), column=0, columnspan=2, sticky="w", pady=5)
+        error = tk.StringVar()
+        ttk.Label(dialog, textvariable=error, foreground="#9a2626").grid(
+            row=len(choices) + 1, column=0, columnspan=2, sticky="w")
+
+        def apply(event=None):
+            problem = submit(*(value.get() for value in values))
+            if problem:
+                error.set(problem)
+                self.center_popup(dialog)
+            else:
+                dialog.destroy()
+
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=len(choices) + 2, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Apply", command=apply).pack(side="left")
+        dialog.bind("<Return>", apply)
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self.center_popup(dialog)
+        dialog.deiconify()
+        if not dialog.winfo_viewable():
+            dialog.wait_visibility()
+        dialog.grab_set()
+        selectors[0].focus_set()
+
+    def center_popup(self, dialog):
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
+        dialog.geometry(f"+{x}+{y}")
+
+    def add_cable_point(self, index, kind):
+        self.commit_cell()
+        points = self.sections[index][f"{kind}s"]
+        point = new_end(next_end_id(points)) if kind == "end" else new_node(next_node_id(points))
+        self.keep_point_positions(index)
+        points.append(point)
+        self.redraw()
+        bounds = self.cell_bounds(index, None, f"{kind}:{point['id']}")
+        self.reveal(bounds[1], bounds[3])
+        self.reveal(bounds[0], bounds[2], horizontal=True)
+        handle = "its header" if kind == "end" else "the black dot"
+        name = "connector" if kind == "end" else "node"
+        self.status.set(f"Added {name} {point['id']}. Drag {handle} to position it.")
+
+    def edit_bundle(self, index, identifier=None, start=None):
+        section = self.sections[index]
+        points = tuple(point["id"] for point in (*section["ends"], *section["nodes"]))
+        bundle = next((item for item in section["bundles"] if item["id"] == identifier), None)
+        if bundle is None:
+            first = start or points[0]
+            second = next(point for point in points if point != first)
+            title = "Add wire bundle"
+            note = None
+        else:
+            first, second = bundle["from"], bundle["to"]
+            title = f"Change wire bundle {identifier} routing"
+            note = "Pinout connections assigned to this bundle will follow the selected connectors or nodes."
+
+        def submit(source, target):
+            if source == target:
+                return "Choose two different connectors or nodes."
+            self.keep_point_positions(index)
+            if bundle is None:
+                section["bundles"].append(new_bundle(next_bundle_id(self.sections), source, target))
+            else:
+                bundle.update({"from": source, "to": target})
+            self.redraw()
+            self.reveal_section(index)
+            return None
+
+        self.topology_dialog(title, (("From connector or node", points, first),
+                                     ("To connector or node", points, second)), submit, note)
+
+    def prepare_removal(self, title, question, bundles):
+        removed = {bundle["id"] for bundle in bundles}
+        affected = [
+            connection for section in self.sections for connection in section.get("connections", [])
+            if connection["bundle"] in removed
+        ]
+        if question is not None:
+            if affected:
+                question += "\n\nConnections assigned to removed bundles will become unassigned."
+            if not centered_native(self.root, messagebox.askyesno, title, question):
+                return False
+        for connection in affected:
+            connection["bundle"] = ""
+        return True
+
+    def remove_cable_component(self, index, kind, identifier):
+        section = self.sections[index]
+        if kind in ("end", "node"):
+            removed = [bundle for bundle in section["bundles"] if identifier in (bundle["from"], bundle["to"])]
+            name = "connector" if kind == "end" else "node"
+            question = f"Remove {name} {identifier} and any wire bundles attached to it?"
+        else:
+            removed = [bundle for bundle in section["bundles"] if bundle["id"] == identifier]
+            question = None
+        if self.prepare_removal("Remove cable component", question, removed):
+            self.keep_point_positions(index)
+            for bundle in removed:
+                section["bundles"].remove(bundle)
+            if kind in ("end", "node"):
+                section[f"{kind}s"] = [point for point in section[f"{kind}s"] if point["id"] != identifier]
+            self.redraw()
+
+    def add_section(self, kind, after=None):
+        self.commit_cell()
+        index = len(self.sections) if after is None else after + 1
+        if kind == "cable":
+            section = new_section(kind, bundle_id=next_bundle_id(self.sections))
+        else:
+            section = new_section(kind)
+        self.sections.insert(index, section)
+        self.active_table = index if kind == "pinout" else None
+        self.redraw()
+        self.reveal_section(index)
+        return index
+
+    def reveal_section(self, index):
+        bounds = self.cell_bounds(index, None, None)
+        if bounds:
+            self.reveal(bounds[1], bounds[1] + 35)
+
+    def move_section(self, index, direction):
+        self.commit_cell()
+        target = index + direction
+        self.sections.insert(target, self.sections.pop(index))
+        self.active_table = target if self.sections[target]["type"] == "pinout" else None
+        self.redraw()
+        self.reveal_section(target)
+
+    def remove_section(self, index):
+        self.commit_cell()
+        label = SECTION_NAMES[self.sections[index]["type"]]
+        bundles = self.sections[index].get("bundles", [])
+        if self.prepare_removal("Remove section", f"Remove this {label.lower()}?", bundles):
+            del self.sections[index]
+            self.active_table = None
+            self.redraw()
+
+    def add_connection(self, index=None, after=None, *, count=1):
+        self.commit_cell()
+        if index is None:
+            index = self.active_table
+        if index is None:
+            index = next((pos for pos, section in enumerate(self.sections) if section["type"] == "pinout"), None)
+        if index is None:
+            index = self.add_section("pinout")
+        connections = self.sections[index]["connections"]
+        row = len(connections) if after is None else after + 1
+        if after is not None:
+            group = connections[after]["bundle"]
+        else:
+            groups = bundle_lookup(self.sections)
+            group = next(iter(groups)) if len(groups) == 1 else ""
+        connections[row:row] = [dict.fromkeys(CONNECTION_FIELDS, "") | {"bundle": group}
+                                for _ in range(count)]
+        self.redraw()
+        self.start_cell(index, row, "pin_a")
+
+    def remove_connection(self, index, row):
+        self.commit_cell()
+        del self.sections[index]["connections"][row]
+        self.redraw()
+
+    def group_connections(self, index):
+        self.commit_cell()
+        self.sections[index]["connections"].sort(
+            key=lambda connection: int(connection["bundle"][1:]) if connection["bundle"] else float("inf")
+        )
+        self.redraw()
+
+    def serialized(self):
+        return json.dumps({"version": 3, **self.project}, ensure_ascii=False, indent=2) + "\n"
+
+    def load(self, project, path=None):
+        self.project = project
+        self.path = path
+        self.active_table = None
+        self.drag = None
+        page = project["page"]
+        self.page_choice.set(f"{page['size']} {page['orientation'].title()}")
+        self.saved = self.serialized()
+        self.root.title(f"{path.name} — Cable Drawing Studio" if path else "Cable Drawing Studio")
+        self.redraw()
+        self.canvas.xview_moveto(0)
+        self.canvas.yview_moveto(0)
+        self.status.set("Drag connector headers or nodes to position them. Click details to edit. Right-click for more actions.")
+
+    def save(self, save_as=False):
+        self.commit_cell()
+        path = self.path
+        if path is None or save_as:
+            chosen = centered_native(
+                self.root, filedialog.asksaveasfilename, title="Save cable project", defaultextension=".json",
+                initialfile=path.name if path else "cable-project.json",
+                filetypes=[("Cable project", "*.json")],
+            )
+            if not chosen:
+                return False
+            path = Path(chosen)
+        data = self.serialized()
+        try:
+            path.write_text(data, encoding="utf-8")
+        except (OSError, ValueError) as error:
+            centered_native(self.root, messagebox.showerror, "Could not save project", str(error))
+            return False
+        self.path, self.saved = path, data
+        self.root.title(f"{path.name} — Cable Drawing Studio")
+        self.status.set(f"Saved {path.name}")
+        return True
+
+    def open_project(self):
+        self.commit_cell()
+        chosen = centered_native(self.root, filedialog.askopenfilename, title="Open cable project",
+                                 filetypes=[("Cable project", "*.json")])
+        if not chosen:
+            return
+        path = Path(chosen)
+        same_file = self.path == path
+        if same_file and not self.confirm_leave():
+            return
+        try:
+            project = parse_project(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as error:
+            centered_native(self.root, messagebox.showerror, "Could not open project", str(error))
+            return
+        if same_file or self.confirm_leave():
+            self.load(project, path)
+
+    def export(self):
+        self.commit_cell()
+        chosen = centered_native(
+            self.root, filedialog.asksaveasfilename, title="Export cable drawing", defaultextension=".svg",
+            initialfile=f"{self.path.stem}.svg" if self.path else "cable-drawing.svg",
+            filetypes=[("SVG drawing", "*.svg")],
+        )
+        if chosen:
+            try:
+                export_svg(chosen, self.project)
+            except (OSError, ValueError) as error:
+                centered_native(self.root, messagebox.showerror, "Export failed", str(error))
+            else:
+                self.status.set(f"Exported {Path(chosen).name}")
+
+    def confirm_leave(self):
+        self.commit_cell()
+        if self.serialized() == self.saved:
+            return True
+        answer = centered_native(
+            self.root, messagebox.askyesnocancel, "Unsaved changes", "Save your cable project before leaving it?")
+        if answer is True:
+            return self.save()
+        return answer is False
+
+    def new_project(self):
+        if self.confirm_leave():
+            self.load(self.blank_project())
+
+    def close(self):
+        if self.confirm_leave():
+            self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    CableEditor(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
