@@ -32,6 +32,41 @@ FIELD_SUGGESTIONS = {
 }
 
 
+CHARCOAL = "#383838"
+DESK = "#292929"
+ACCENT = "#587995"
+
+
+def configure_theme(root):
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=CHARCOAL, foreground="#f2f2f2",
+                    bordercolor="#202020", lightcolor="#555555", darkcolor="#303030")
+    for widget in ("TButton", "TMenubutton"):
+        style.configure(widget, background="#464646", padding=(9, 4), width=-1,
+                        arrowcolor="white")
+        style.map(widget, background=[("pressed", ACCENT), ("active", "#555555")],
+                  bordercolor=[("focus", "#96bad7")])
+    style.configure("TScrollbar", background="#505050", troughcolor=DESK, arrowcolor="white")
+    style.map("TScrollbar", background=[("active", "#666666")])
+    style.configure("Dark.TCombobox", arrowcolor="white", padding=4)
+    style.map("Dark.TCombobox", fieldbackground=[("readonly", DESK)],
+              foreground=[("readonly", "white")], background=[("active", ACCENT), ("!disabled", "#484848")],
+              selectbackground=[("focus", ACCENT), ("!focus", DESK)], selectforeground=[("readonly", "white")])
+    for widget in ("TEntry", "TCombobox"):
+        style.configure(widget, foreground="#162338", fieldbackground="white", insertcolor="#162338")
+    for widget in ("Menu", "TCombobox*Listbox"):
+        root.option_add(f"*{widget}.background", CHARCOAL)
+        root.option_add(f"*{widget}.foreground", "white")
+    root.option_add("*Menu.activeBackground", ACCENT)
+    root.option_add("*Menu.activeForeground", "white")
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+    root.option_add("*Toplevel.background", CHARCOAL)
+    icon = Path(__file__).with_name("kabal.ico")
+    if root.tk.call("tk", "windowingsystem") == "win32" and icon.exists():
+        root.iconbitmap(default=str(icon))
+
+
 @dataclass
 class PointDrag:
     section: int
@@ -45,7 +80,8 @@ class PointDrag:
 
 class CableEditor(ttk.Frame):
     def __init__(self, root):
-        super().__init__(root, padding=14)
+        configure_theme(root)
+        super().__init__(root)
         self.root = root
         self.pack(fill="both", expand=True)
         self.path = None
@@ -56,7 +92,7 @@ class CableEditor(ttk.Frame):
         self.active_table = None
         self.cell = None
         self.drag = None
-        self.status = tk.StringVar()
+        self.message_timer = None
 
         root.geometry("1080x760")
         root.minsize(670, 490)
@@ -65,26 +101,31 @@ class CableEditor(ttk.Frame):
         root.bind("<Control-o>", lambda event: self.open_project())
         self.page_choice = tk.StringVar()
 
-        toolbar = ttk.Frame(self)
-        toolbar.pack(fill="x", pady=(0, 10))
-        for label, command in (
-            ("New", self.new_project), ("Open…", self.open_project), ("Save", self.save),
-            ("Save as…", lambda: self.save(save_as=True)), ("Add connection", self.add_connection),
-        ):
-            ttk.Button(toolbar, text=label, command=command).pack(side="left", padx=(0, 6))
-        self.add_button = ttk.Menubutton(toolbar, text="Add section")
-        self.add_button.configure(menu=self.section_menu(self.add_button))
-        self.add_button.pack(side="left")
-        ttk.Button(toolbar, text="Export SVG…", command=self.export).pack(side="right")
-        page_control = ttk.Frame(toolbar)
-        page_control.pack(side="right", padx=(8, 12))
-        ttk.Label(page_control, text="Page").pack(side="left", padx=(0, 5))
+        toolbar = ttk.Frame(self, padding=(10, 6))
+        toolbar.pack(fill="x")
+        file_button = ttk.Menubutton(toolbar, text="File")
+        files = tk.Menu(file_button, tearoff=False)
+        files.add_command(label="New", command=self.new_project)
+        files.add_command(label="Open…", command=self.open_project, accelerator="Ctrl+O")
+        files.add_separator()
+        files.add_command(label="Save", command=self.save, accelerator="Ctrl+S")
+        files.add_command(label="Save as…", command=lambda: self.save(save_as=True))
+        file_button.configure(menu=files)
+        file_button.pack(side="left")
+        ttk.Button(toolbar, text="Save", command=self.save).pack(side="left", padx=6)
+        add_button = ttk.Menubutton(toolbar, text="+ Add")
+        additions = self.section_menu(add_button)
+        additions.insert_separator(0)
+        additions.insert_command(0, label="Connection", command=self.add_connection)
+        add_button.configure(menu=additions)
+        add_button.pack(side="left")
+        ttk.Button(toolbar, text="Export SVG", command=self.export).pack(side="right")
         page_selector = ttk.Combobox(
-            page_control, textvariable=self.page_choice, state="readonly", width=14,
+            toolbar, textvariable=self.page_choice, state="readonly", width=14, style="Dark.TCombobox",
             values=[f"{size} {orientation.title()}" for size in ("A3", "A4", "A5")
                     for orientation in ORIENTATIONS],
         )
-        page_selector.pack(side="left")
+        page_selector.pack(side="right", padx=8)
         page_selector.bind("<<ComboboxSelected>>", lambda event: self.change_page())
         toolbar.bind("<Configure>", lambda event: root.minsize(max(670, toolbar.winfo_reqwidth() + 28), 490))
 
@@ -92,7 +133,7 @@ class CableEditor(ttk.Frame):
         panel.pack(fill="both", expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
-        self.canvas = tk.Canvas(panel, background="#e5ebf1", highlightthickness=0)
+        self.canvas = tk.Canvas(panel, background=DESK, highlightthickness=0)
         vertical = ttk.Scrollbar(panel, orient="vertical", command=self.canvas.yview)
         horizontal = ttk.Scrollbar(panel, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
@@ -110,8 +151,15 @@ class CableEditor(ttk.Frame):
         self.canvas.bind("<MouseWheel>", self.wheel)
         self.canvas.bind("<Button-4>", lambda event: self.canvas.yview_scroll(-1, "units"))
         self.canvas.bind("<Button-5>", lambda event: self.canvas.yview_scroll(1, "units"))
-        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        self.message = ttk.Label(toolbar, width=1, anchor="center", foreground="#cbddeb")
+        self.message.pack(fill="x", expand=True, padx=6)
         self.load(self.blank_project())
+
+    def notify(self, text):
+        if self.message_timer is not None:
+            self.after_cancel(self.message_timer)
+        self.message.configure(text=text)
+        self.message_timer = self.after(3500, lambda: self.message.configure(text=""))
 
     @staticmethod
     def blank_project():
@@ -499,7 +547,7 @@ class CableEditor(ttk.Frame):
         for row, (label, options, initial) in enumerate(choices):
             ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=5)
             value = tk.StringVar(value=initial)
-            selector = ttk.Combobox(dialog, textvariable=value, values=options, state="readonly")
+            selector = ttk.Combobox(dialog, textvariable=value, values=options, state="readonly", style="Dark.TCombobox")
             selector.grid(row=row, column=1, sticky="ew", pady=5)
             selectors.append(selector)
             values.append(value)
@@ -507,7 +555,7 @@ class CableEditor(ttk.Frame):
             ttk.Label(dialog, text=note, wraplength=350).grid(
                 row=len(choices), column=0, columnspan=2, sticky="w", pady=5)
         error = tk.StringVar()
-        ttk.Label(dialog, textvariable=error, foreground="#9a2626").grid(
+        ttk.Label(dialog, textvariable=error, foreground="#ffaaaa").grid(
             row=len(choices) + 1, column=0, columnspan=2, sticky="w")
 
         def apply(event=None):
@@ -549,7 +597,7 @@ class CableEditor(ttk.Frame):
         self.reveal(bounds[0], bounds[2], horizontal=True)
         handle = "its header" if kind == "end" else "the black dot"
         name = "connector" if kind == "end" else "node"
-        self.status.set(f"Added {name} {point['id']}. Drag {handle} to position it.")
+        self.notify(f"Added {name} {point['id']}. Drag {handle} to position it.")
 
     def edit_bundle(self, index, identifier=None, start=None):
         section = self.sections[index]
@@ -690,11 +738,11 @@ class CableEditor(ttk.Frame):
         page = project["page"]
         self.page_choice.set(f"{page['size']} {page['orientation'].title()}")
         self.saved = self.serialized()
-        self.root.title(f"{path.name} — Cable Drawing Studio" if path else "Cable Drawing Studio")
+        self.root.title(f"Kabal — {path.name if path else 'Untitled'}")
         self.redraw()
         self.canvas.xview_moveto(0)
         self.canvas.yview_moveto(0)
-        self.status.set("Drag connector headers or nodes to position them. Click details to edit. Right-click for more actions.")
+        self.message.configure(text="")
 
     def save(self, save_as=False):
         self.commit_cell()
@@ -715,8 +763,8 @@ class CableEditor(ttk.Frame):
             centered_native(self.root, messagebox.showerror, "Could not save project", str(error))
             return False
         self.path, self.saved = path, data
-        self.root.title(f"{path.name} — Cable Drawing Studio")
-        self.status.set(f"Saved {path.name}")
+        self.root.title(f"Kabal — {path.name}")
+        self.notify(f"Saved {path.name}")
         return True
 
     def open_project(self):
@@ -750,7 +798,7 @@ class CableEditor(ttk.Frame):
             except (OSError, ValueError) as error:
                 centered_native(self.root, messagebox.showerror, "Export failed", str(error))
             else:
-                self.status.set(f"Exported {Path(chosen).name}")
+                self.notify(f"Exported {Path(chosen).name}")
 
     def confirm_leave(self):
         self.commit_cell()
