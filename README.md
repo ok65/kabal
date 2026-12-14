@@ -17,3 +17,22 @@ On Windows, double-click **Cable Drawing Studio.pyw**. It requires Python with T
 - Save as JSON to reopen the drawing for editing, including connector positions. Older projects still open. **Export SVG** saves the sheets in one vertically stacked vector drawing.
 
 Cable and connector outlines are schematic.
+
+## Releases and updates
+
+For an installation that can update itself, install Git and Python with Tkinter, then clone the stable branch into a separate folder.
+
+```sh
+git clone --branch release https://github.com/ok65/kabal.git Kabal-release
+```
+
+Open **Cable Drawing Studio.pyw** in that folder. **File → Check for updates** shows the installed version and checks the configured Git origin. **Check for updates on startup** is optional. Installation always requires confirmation. Development checkouts on `main` and downloaded ZIPs cannot self-update.
+
+Keep drawings outside the installation folder. Save your work and close other Kabal instances before updating. The helper requires a clean checkout tracking `origin/release` and fast-forwards to the reviewed commit with a matching stable version tag. It restarts Kabal with a blank drawing. If the new process exits with an error within eight seconds, the helper tries to restore the previous clean checkout. The previous commit is retained at `refs/kabal/previous`.
+
+To publish, bump `VERSION` on `main` using major.minor.patch, test the commit, then tag it and advance the release branch together. For example, from a tested main commit containing version 1.0.1:
+
+```sh
+git tag v1.0.1
+git push --atomic origin HEAD:refs/heads/release refs/tags/v1.0.1
+```

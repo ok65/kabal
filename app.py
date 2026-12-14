@@ -1,11 +1,14 @@
 """Interactive desktop editor for point-to-point cable drawings."""
 
 import json
+import queue
+import threading
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import updater
 from cable_project import (
     CONNECTION_FIELDS, DEFAULT_PAGE, ORIENTATIONS, SECTION_FIELDS, SECTION_NAMES, UNITS,
     bundle_lookup, new_bundle, new_end, new_node, new_section,
@@ -110,6 +113,13 @@ class CableEditor(ttk.Frame):
         files.add_separator()
         files.add_command(label="Save", command=self.save, accelerator="Ctrl+S")
         files.add_command(label="Save as…", command=lambda: self.save(save_as=True))
+        files.add_separator()
+        self.update_check = None
+        self.startup_flag = Path.home() / ".kabal-check-updates"
+        self.auto_check = tk.BooleanVar(value=self.startup_flag.is_file())
+        files.add_command(label=f"Check for updates… (v{updater.VERSION})", command=self.check_updates)
+        files.add_checkbutton(label="Check for updates on startup", variable=self.auto_check,
+                              command=self.toggle_startup_check)
         file_button.configure(menu=files)
         file_button.pack(side="left")
         ttk.Button(toolbar, text="Save", command=self.save).pack(side="left", padx=6)
@@ -154,6 +164,67 @@ class CableEditor(ttk.Frame):
         self.message = ttk.Label(toolbar, width=1, anchor="center", foreground="#cbddeb")
         self.message.pack(fill="x", expand=True, padx=6)
         self.load(self.blank_project())
+        if self.auto_check.get():
+            self.after(800, lambda: self.check_updates(silent=True))
+
+    def toggle_startup_check(self):
+        try:
+            if self.auto_check.get():
+                updater.release_head(updater.ROOT)
+                self.startup_flag.touch()
+            else:
+                self.startup_flag.unlink(missing_ok=True)
+        except (OSError, updater.UpdateError) as error:
+            self.auto_check.set(self.startup_flag.is_file())
+            centered_native(self.root, messagebox.showerror, "Kabal updates", str(error))
+
+    def check_updates(self, silent=False):
+        if self.update_check is not None:
+            self.notify("Already checking for updates…")
+            return
+        results = queue.SimpleQueue()
+        self.update_check = results
+        if not silent:
+            self.notify("Checking for updates…")
+
+        def fetch():
+            try:
+                results.put(updater.check(updater.ROOT))
+            except updater.UpdateError as error:
+                results.put(error)
+
+        threading.Thread(target=fetch, daemon=True).start()
+        self.after(150, self.finish_update_check, silent)
+
+    def finish_update_check(self, silent):
+        if self.update_check.empty() or self.grab_current() or self.drag is not None:
+            self.after(150, self.finish_update_check, silent)
+            return
+        result = self.update_check.get()
+        self.update_check = None
+        self.message.configure(text="")
+        if isinstance(result, updater.UpdateError):
+            if not silent:
+                centered_native(self.root, messagebox.showerror, "Kabal updates", str(result))
+            return
+        if result is None:
+            if not silent:
+                centered_native(self.root, messagebox.showinfo, "Kabal updates",
+                                f"Kabal v{updater.VERSION} is up to date.")
+            return
+        prompt = (f"Kabal v{updater.VERSION} → v{result.version}\n\n{result.notes[:600]}"
+                  "\n\nInstall this update and restart Kabal?")
+        if not centered_native(self.root, messagebox.askyesno, "Update available", prompt):
+            return
+        if not self.confirm_leave():
+            return
+        try:
+            updater.ready(updater.ROOT, result.previous)
+            self.update_process = updater.launch(result)
+        except (OSError, updater.UpdateError) as error:
+            centered_native(self.root, messagebox.showerror, "Kabal updates", str(error))
+            return
+        self.root.destroy()
 
     def notify(self, text):
         if self.message_timer is not None:
