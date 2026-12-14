@@ -1,6 +1,9 @@
 """Interactive desktop editor for point-to-point cable drawings."""
 
+import hashlib
 import json
+import os
+import secrets
 import queue
 import threading
 import tkinter as tk
@@ -9,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import updater
+from live_bridge import LiveBridge
 from cable_project import (
     CONNECTION_FIELDS, DEFAULT_PAGE, ORIENTATIONS, SECTION_FIELDS, SECTION_NAMES, UNITS,
     bundle_lookup, new_bundle, new_end, new_node, new_section,
@@ -801,13 +805,69 @@ class CableEditor(ttk.Frame):
     def serialized(self):
         return json.dumps({"version": 3, **self.project}, ensure_ascii=False, indent=2) + "\n"
 
+    def live_command(self, request):
+        """Run on Tk's thread. Never commit an in-progress human edit."""
+        command = request.get("command")
+        busy = bool(self.cell or self.drag or self.grab_current() or
+                    getattr(self.root, "native_dialog_open", False))
+        data = self.serialized()
+        revision = hashlib.sha256((self.document_id + data).encode()).hexdigest()
+        status = dict(pid=os.getpid(), path=str(self.path) if self.path else None,
+                      revision=revision, dirty=data != self.saved, busy=busy)
+        if command == "status":
+            return status
+        if busy:
+            raise ValueError("Finish the current edit, drag or dialog first.")
+        if command == "get":
+            return dict(status, project=json.loads(data))
+        if request.get("revision") != revision:
+            raise ValueError("Drawing changed. Read it again before writing.")
+        if command == "save":
+            if not self.path:
+                raise ValueError("Choose a filename with Save as in Kabal first.")
+            if self.path.stat().st_mtime_ns != self.file_time:
+                raise ValueError("File changed on disk. Review it in Kabal first.")
+            self.write_project(self.path)
+        elif command in ("apply", "set"):
+            candidate = request.get("project")
+            if command == "set":
+                candidate = json.loads(data)
+                set_text(candidate, request.get("path"), request.get("value"))
+            if not isinstance(candidate, dict) or candidate.get("version") != 3:
+                raise ValueError("Expected a version 3 project.")
+            project = parse_project(candidate)
+            if {"version": 3, **project} != candidate:
+                raise ValueError("Unexpected or missing fields. Start with the output of get.")
+            previous = self.project
+            self.project = project
+            try:
+                self.redraw()
+            except Exception:
+                self.project = previous
+                self.redraw()
+                raise
+            self.active_table = None
+            self.sync_page()
+            self.notify("Drawing updated via CLI")
+        else:
+            raise ValueError("Unknown drawing command.")
+        return self.live_command({"command": "status"})
+
+    def sync_page(self):
+        page = self.project["page"]
+        self.page_choice.set(f"{page['size']} {page['orientation'].title()}")
+
     def load(self, project, path=None):
+        self.document_id = secrets.token_hex(16)
+        try:
+            self.file_time = path.stat().st_mtime_ns if path else None
+        except OSError:
+            self.file_time = None  # The CLI must not recreate a removed file.
         self.project = project
         self.path = path
         self.active_table = None
         self.drag = None
-        page = project["page"]
-        self.page_choice.set(f"{page['size']} {page['orientation'].title()}")
+        self.sync_page()
         self.saved = self.serialized()
         self.root.title(f"Kabal — {path.name if path else 'Untitled'}")
         self.redraw()
@@ -827,16 +887,22 @@ class CableEditor(ttk.Frame):
             if not chosen:
                 return False
             path = Path(chosen)
-        data = self.serialized()
         try:
-            path.write_text(data, encoding="utf-8")
+            self.write_project(path)
         except (OSError, ValueError) as error:
             centered_native(self.root, messagebox.showerror, "Could not save project", str(error))
             return False
+        return True
+
+    def write_project(self, path):
+        data = self.serialized()
+        path.write_text(data, encoding="utf-8")
+        if path != self.path:
+            self.document_id = secrets.token_hex(16)
+        self.file_time = path.stat().st_mtime_ns
         self.path, self.saved = path, data
         self.root.title(f"Kabal — {path.name}")
         self.notify(f"Saved {path.name}")
-        return True
 
     def open_project(self):
         self.commit_cell()
@@ -890,10 +956,36 @@ class CableEditor(ttk.Frame):
             self.root.destroy()
 
 
+def set_text(project, pointer, value):
+    if not isinstance(pointer, str) or not pointer.startswith("/") or not isinstance(value, str):
+        raise ValueError("Expected a JSON Pointer and a text value.")
+    parts = [key.replace("~1", "/").replace("~0", "~") for key in pointer[1:].split("/")]
+    record = project
+    for key in parts[:-1]:
+        if isinstance(record, list) and key.isdecimal() and int(key) < len(record):
+            record = record[int(key)]
+        elif isinstance(record, dict) and key in record:
+            record = record[key]
+        else:
+            raise ValueError("Unknown project path.")
+    if not isinstance(record, dict) or not isinstance(record.get(parts[-1]), str):
+        raise ValueError("Path must point to an existing text field.")
+    record[parts[-1]] = value
+
+
 def main():
     root = tk.Tk()
-    CableEditor(root)
-    root.mainloop()
+    editor = CableEditor(root)
+    try:
+        bridge = LiveBridge(editor)
+    except OSError as error:
+        editor.notify(f"CLI unavailable: {error}")
+        bridge = None
+    try:
+        root.mainloop()
+    finally:
+        if bridge:
+            bridge.close()
 
 
 if __name__ == "__main__":

@@ -7,6 +7,14 @@ from ctypes import wintypes
 
 def centered_native(parent, callback, *args, **kwargs):
     """Open a native dialog with the main window as its owner."""
+    parent.native_dialog_open = True
+    try:
+        return _show_native(parent, callback, *args, **kwargs)
+    finally:
+        parent.native_dialog_open = False
+
+
+def _show_native(parent, callback, *args, **kwargs):
     if sys.platform != "win32":
         return callback(*args, parent=parent, **kwargs)
 

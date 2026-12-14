@@ -18,6 +18,31 @@ On Windows, double-click **Cable Drawing Studio.pyw**. It requires Python with T
 
 Cable and connector outlines are schematic.
 
+## Live CLI for AI and scripts
+
+Start Kabal normally. Restart once if it was open before installing this feature. Run these PowerShell commands from the Kabal folder.
+
+```powershell
+python kabal_cli.py sessions
+$drawing = python kabal_cli.py get | ConvertFrom-Json
+python kabal_cli.py set /sections/0/title "Sensor harness" --revision $drawing.revision
+```
+
+The example assumes section 0 is a title block. Changes appear immediately and stay unsaved. If several windows are open, use `python kabal_cli.py --pid 1234 get` and include the same PID before each command.
+
+| Command | Result |
+| --- | --- |
+| `sessions` | Lists running editors and their PIDs. |
+| `status` | Reports the file path, revision, dirty flag and busy state. |
+| `get` | Returns status plus the current in-memory project, including unsaved edits. |
+| `set PATH VALUE --revision TOKEN` | Replaces one existing text field using a JSON Pointer relative to the project. Array indexes start at zero. |
+| `apply --revision TOKEN` | Reads a complete UTF-8 version 3 project or edited get response from stdin. Validates the whole drawing before updating it. |
+| `save --revision TOKEN` | Saves to the current file. Choose a filename in the GUI first for untitled drawings. |
+
+Use the revision from the last read or successful edit. If it is stale, read again and reconcile changes before retrying. Finish active cell edits, drags and dialogs first. Commands print one JSON object with `ok` and return a nonzero exit code on failure. After a timeout, check the drawing before retrying.
+
+Kabal automatically starts a loopback-only listener per window. Local processes that can read the session credentials in `~/.kabal/sessions` can read, edit and save the active drawing. Keep these files private. Messages are limited to 8 MiB.
+
 ## Releases and updates
 
 For an installation that can update itself, install Git and Python with Tkinter, then clone the stable branch into a separate folder.
