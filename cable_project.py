@@ -1,7 +1,10 @@
 """Cable drawing section defaults and saved project validation."""
 
 import re
+from datetime import date
 from itertools import count
+
+from image_assets import validate_images
 
 
 UNITS = ("mm", "cm", "m", "in", "ft")
@@ -15,20 +18,41 @@ PAPER_SIZES = {
 ORIENTATIONS = ("portrait", "landscape")
 DEFAULT_PAGE = {"size": "A4", "orientation": "portrait"}
 DEFAULT_NOTES_TITLE = "ASSEMBLY NOTES"
+DEFAULT_CABLE_TYPE = "Standard Hook-up Wire"
 CONNECTION_FIELDS = ("bundle", "pin_a", "pin_b", "signal", "gauge", "color")
+BOM_FIELDS = ("description", "part_number", "quantity", "unit", "references")
 SECTION_NAMES = {
     "title": "Title block",
-    "cable": "Cable diagram",
+    "cable": "Simple cable diagram",
+    "wire_bundles": "Wire bundles",
+    "detailed_cable": "Detailed cable diagram",
     "pinout": "Pinout table",
     "pinout_diagram": "Pinout diagram",
+    "bom": "BOM (Bill of Materials)",
     "notes": "Notes",
+    "page_break": "Page break",
 }
 SECTION_FIELDS = {
-    "title": {"title": "Drawing title", "part_number": "Part number", "revision": "Revision"},
+    "title": {"title": "Drawing title", "part_number": "Part number", "revision": "Revision",
+              "created": "Creation date"},
     "notes": {"notes": "Assembly notes", "notes_title": "Notes title"},
 }
 BUNDLE_FIELDS = ("id", "from", "to", "length", "unit", "jacket")
 LEGACY_CABLE_FIELDS = ("connector_a", "connector_b", "length", "unit", "jacket")
+
+
+FIELD_SUGGESTIONS = {
+    "connector": (
+        "M8", "M12", "RJ45", "USB-A", "USB-C", "BNC", "DE-9 (DB9)",
+        "JST-XH", "Molex KK", "IDC ribbon", "Ferrule", "Ring terminal", "Flying leads",
+    ),
+    "jacket": (DEFAULT_CABLE_TYPE, "PVC", "PUR", "TPE", "PE", "FEP", "PTFE", "LSZH", "Silicone"),
+    "gauge": (
+        "0.14 mm²", "0.25 mm²", "0.34 mm²", "0.5 mm²", "0.75 mm²", "1 mm²", "1.5 mm²", "2.5 mm²",
+        "30 AWG", "28 AWG", "26 AWG", "24 AWG", "22 AWG", "20 AWG", "18 AWG", "16 AWG", "14 AWG", "12 AWG",
+    ),
+    "color": ("Black", "White", "Grey", "Brown", "Red", "Orange", "Yellow", "Green", "Blue", "Violet", "Pink"),
+}
 
 
 def page_dimensions(project):
@@ -40,7 +64,7 @@ def page_dimensions(project):
 
 def new_bundle(bundle_id, from_end, to_end):
     return {"id": bundle_id, "from": from_end, "to": to_end,
-            "length": "", "unit": "mm", "jacket": ""}
+            "length": "", "unit": "mm", "jacket": DEFAULT_CABLE_TYPE}
 
 
 def new_end(identifier):
@@ -57,8 +81,23 @@ def new_section(kind, *, bundle_id="W1"):
                 "nodes": [], "bundles": [new_bundle(bundle_id, "A", "B")]}
     if kind == "pinout":
         return {"type": kind, "connections": []}
+    if kind == "bom":
+        return {"type": kind, "items": []}
     defaults = {"title": "Cable assembly", "revision": "A", "notes_title": DEFAULT_NOTES_TITLE}
+    if kind == "title":
+        defaults["created"] = date.today().isoformat()
     return {"type": kind, **{key: defaults.get(key, "") for key in SECTION_FIELDS.get(kind, {})}}
+
+
+def source_index(sections, index, kind):
+    """A diagram uses the preceding definition, falling back to the first one."""
+    matches = [i for i, section in enumerate(sections) if section["type"] == kind]
+    return next((i for i in reversed(matches) if i <= index), matches[0] if matches else None)
+
+
+def detailed_connectors(sections, index):
+    owner = source_index(sections, index, "cable")
+    return {} if owner is None else {end["id"]: end for end in sections[owner]["ends"]}
 
 
 def bundle_lookup(sections):
@@ -67,6 +106,20 @@ def bundle_lookup(sections):
         for section in sections if section["type"] == "cable"
         for bundle in section["bundles"]
     }
+
+
+def resolve_pin(value, fallback_connector=None):
+    """Resolve a qualified reference or a legacy pin relative to its bundle."""
+    pin = value.strip()
+    if not pin or pin.upper() == "NC":
+        return None
+    connector, separator, label = pin.partition(".")
+    if separator and re.fullmatch(r"[A-Za-z]+", connector.strip()):
+        label = label.strip()
+        return (connector.strip().upper(), label) if label else None
+    if fallback_connector and re.fullmatch(r"[A-Z]+", fallback_connector):
+        return fallback_connector, pin
+    return None
 
 
 def next_bundle_id(sections):
@@ -127,6 +180,9 @@ def _validate_end(record):
     if not isinstance(notes, str):
         raise ValueError(f"Connector {end['id']} has invalid notes.")
     position = _validate_position(record.get("position"), f"Connector {end['id']}")
+    for field in ("images", "detailed_images"):
+        if field in record:
+            end[field] = validate_images(record[field], connector=True)
     return {**end, "notes": notes, "position": position}
 
 
@@ -170,11 +226,19 @@ def _validate_sections(sections):
     bundle_ids = set()
     for section in sections:
         kind = _section_kind(section)
+        if kind == "title" and section.get("created", "") == "":
+            section = {**section, "created": date.today().isoformat()}
         if kind == "notes" and "notes_title" not in section:
             section = {**section, "notes_title": DEFAULT_NOTES_TITLE}
         checked = {"type": kind, **_text_fields(
             section, SECTION_FIELDS.get(kind, {}), f"The {SECTION_NAMES[kind].lower()} contains invalid text."
         )}
+        if "hidden" in section:
+            if kind not in ("cable", "pinout", "wire_bundles") or not isinstance(section["hidden"], bool):
+                raise ValueError("Invalid section visibility.")
+            checked["hidden"] = section["hidden"]
+        if kind == "notes" and "images" in section:
+            checked["images"] = validate_images(section["images"])
         if kind == "cable":
             ends = [
                 _validate_end(end)
@@ -205,6 +269,11 @@ def _validate_sections(sections):
                     raise ValueError(f"Bundle {label} has an invalid length unit.")
                 bundle_ids.add(label)
             checked.update(ends=ends, nodes=nodes, bundles=bundles)
+        elif kind == "bom":
+            checked["items"] = [
+                _text_fields(row, BOM_FIELDS, "The project contains an invalid BOM item.")
+                for row in _records(section.get("items"), "The project contains an invalid bill of materials.")
+            ]
         elif kind == "pinout":
             checked["connections"] = [
                 _text_fields(row, CONNECTION_FIELDS, "The project contains an invalid pinout connection.")

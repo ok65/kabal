@@ -8,35 +8,22 @@ import queue
 import threading
 import tkinter as tk
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import updater
 from live_bridge import LiveBridge
 from cable_project import (
-    CONNECTION_FIELDS, DEFAULT_PAGE, ORIENTATIONS, SECTION_FIELDS, SECTION_NAMES, UNITS,
-    bundle_lookup, new_bundle, new_end, new_node, new_section,
-    next_bundle_id, next_end_id, next_node_id, parse_project,
+    BOM_FIELDS, CONNECTION_FIELDS, DEFAULT_PAGE, ORIENTATIONS, SECTION_FIELDS, SECTION_NAMES, UNITS,
+    FIELD_SUGGESTIONS, bundle_lookup, detailed_connectors, new_bundle, new_end, new_node, new_section,
+    next_bundle_id, next_end_id, next_node_id, parse_project, source_index,
 )
 from dialog_position import centered_native
 from drawing import (
     END_HEADER, END_MARGIN, NODE_DIAMETER, TITLE_SIZE, WIDTH,
-    export_svg, preview_font, render_preview, title_edit_height,
+    export_pdf, preview_font, render_preview, title_edit_height,
 )
-
-
-FIELD_SUGGESTIONS = {
-    "connector": (
-        "M8", "M12", "RJ45", "USB-A", "USB-C", "BNC", "DE-9 (DB9)",
-        "JST-XH", "Molex KK", "IDC ribbon", "Ferrule", "Ring terminal", "Flying leads",
-    ),
-    "jacket": ("PVC", "PUR", "TPE", "PE", "FEP", "PTFE", "LSZH", "Silicone"),
-    "gauge": (
-        "0.14 mm²", "0.25 mm²", "0.34 mm²", "0.5 mm²", "0.75 mm²", "1 mm²", "1.5 mm²", "2.5 mm²",
-        "30 AWG", "28 AWG", "26 AWG", "24 AWG", "22 AWG", "20 AWG", "18 AWG", "16 AWG", "14 AWG", "12 AWG",
-    ),
-    "color": ("Black", "White", "Grey", "Brown", "Red", "Orange", "Yellow", "Green", "Blue", "Violet", "Pink"),
-}
 
 
 CHARCOAL = "#383838"
@@ -133,7 +120,7 @@ class CableEditor(ttk.Frame):
         additions.insert_command(0, label="Connection", command=self.add_connection)
         add_button.configure(menu=additions)
         add_button.pack(side="left")
-        ttk.Button(toolbar, text="Export SVG", command=self.export).pack(side="right")
+        ttk.Button(toolbar, text="Export PDF", command=self.export).pack(side="right")
         page_selector = ttk.Combobox(
             toolbar, textvariable=self.page_choice, state="readonly", width=14, style="Dark.TCombobox",
             values=[f"{size} {orientation.title()}" for size in ("A3", "A4", "A5")
@@ -240,7 +227,7 @@ class CableEditor(ttk.Frame):
     def blank_project():
         return {
             "page": DEFAULT_PAGE.copy(),
-            "sections": [new_section(kind) for kind in ("title", "cable", "pinout")],
+            "sections": [new_section(kind) for kind in ("title", "cable", "wire_bundles", "pinout")],
         }
 
     def change_page(self):
@@ -298,13 +285,26 @@ class CableEditor(ttk.Frame):
     def double_click(self, event):
         index, row, field = self.hit(event)
         if index is not None and row is None:
+            if field and field.startswith(("end_image:", "detail_image:", "notes_image:")):
+                kind, key = field.split(":")
+                self.commit_cell()
+                if kind in ("end_image", "detail_image"):
+                    self.manage_images(index, connector=key)
+                else:
+                    self.manage_images(index, selected=int(key))
+                return
             kind = self.sections[index]["type"]
+            if kind == "detailed_cable" and field != "section_break":
+                self.edit_definition(index)
+                return
             if kind in SECTION_FIELDS:
                 if self.cell is None:
                     field = field if self.is_inline_field(field) else self.first_section_field(kind)
                     self.start_cell(index, None, field, near=self.canvas_point(event)[1])
             elif kind == "pinout" and not self.sections[index]["connections"]:
                 self.add_connection(index)
+            elif kind == "bom" and field is None and not self.sections[index]["items"]:
+                self.add_bom_item(index)
 
     def cell_fragments(self, index, row, field):
         return [box[3:] for box in self.hit_boxes if box[:3] == (index, row, field)]
@@ -325,7 +325,7 @@ class CableEditor(ttk.Frame):
         self.highlight_break(bounds)
         if self.drag or self.is_point_handle(field):
             cursor = "fleur"
-        elif field == "section_break":
+        elif field == "section_break" or (field and field.startswith(("end_image:", "detail_image:", "notes_image:"))):
             cursor = "hand2"
         elif row is not None or self.is_inline_field(field):
             cursor = "xterm"
@@ -354,6 +354,8 @@ class CableEditor(ttk.Frame):
 
     def keep_point_positions(self, index):
         section = self.sections[index]
+        if section.get("hidden"):
+            return
         for kind in ("end", "node"):
             for point in section[f"{kind}s"]:
                 if point["position"] is None:
@@ -403,10 +405,13 @@ class CableEditor(ttk.Frame):
     def editable_record(self, index, row, field):
         section = self.sections[index]
         if row is not None:
-            return section["connections"][row], field
+            rows = section["items"] if section["type"] == "bom" else section["connections"]
+            return rows[row], field
         if field.startswith("section:"):
             return section, field.split(":")[1]
         kind, identifier, key = field.split(":")
+        if kind == "bundle":
+            return bundle_lookup(self.sections)[identifier], key
         records = section["ends"] if kind == "end" else section["bundles"]
         return next(record for record in records if record["id"] == identifier), key
 
@@ -447,8 +452,10 @@ class CableEditor(ttk.Frame):
         bounds = self.cell_bounds(index, row, field, near)
         if bounds is None:
             return
-        if row is not None:
+        if row is not None and self.sections[index]["type"] == "pinout":
             self.active_table = index
+            if field in ("pin_a", "pin_b"):
+                self.notify("Pin example A.2 · NC for unconnected")
         record, key = self.editable_record(index, row, field)
         multiline = field == "section:notes"
         if multiline:
@@ -458,7 +465,7 @@ class CableEditor(ttk.Frame):
             editor.mark_set("insert", "end-1c")
             editor.bind("<FocusOut>", lambda event: self.commit_cell())
             editor.bind("<Control-Return>", lambda event: self.end_edit(apply=True))
-        elif key in ("bundle", "unit") or key in FIELD_SUGGESTIONS:
+        elif key == "bundle" or (key == "unit" and row is None) or key in FIELD_SUGGESTIONS:
             value = tk.StringVar(value="Unassigned" if key == "bundle" and not record[key] else record[key])
             if key == "bundle":
                 choices = ("Unassigned", *bundle_lookup(self.sections))
@@ -513,17 +520,21 @@ class CableEditor(ttk.Frame):
             else:
                 self.commit_cell()
             return "break"
-        count = len(self.sections[index]["connections"])
+        section = self.sections[index]
+        if section["type"] == "bom":
+            fields, count = BOM_FIELDS, len(section["items"])
+        else:
+            fields, count = CONNECTION_FIELDS, len(section["connections"])
         if vertical:
             if row + 1 < count:
                 self.start_cell(index, row + 1, field)
             else:
                 self.commit_cell()
         else:
-            position = row * len(CONNECTION_FIELDS) + CONNECTION_FIELDS.index(field) + (-1 if backward else 1)
-            if 0 <= position < count * len(CONNECTION_FIELDS):
-                next_row, column = divmod(position, len(CONNECTION_FIELDS))
-                self.start_cell(index, next_row, CONNECTION_FIELDS[column])
+            position = row * len(fields) + fields.index(field) + (-1 if backward else 1)
+            if 0 <= position < count * len(fields):
+                next_row, column = divmod(position, len(fields))
+                self.start_cell(index, next_row, fields[column])
             else:
                 self.commit_cell()
         return "break"
@@ -547,6 +558,23 @@ class CableEditor(ttk.Frame):
             menu.add_cascade(label="Add section", menu=self.section_menu(menu, index))
         elif index is not None:
             kind = self.sections[index]["type"]
+            if kind == "page_break":
+                menu.add_cascade(label="Add section", menu=self.section_menu(menu, index))
+            if kind in ("detailed_cable", "cable"):
+                connector = None
+                if field and field.startswith(("detail_image:", "end:", "end_image:")):
+                    connector = field.split(":")[1]
+                menu.add_command(label="Edit cable…", command=lambda: self.edit_definition(
+                    index, focus="connectors" if connector else "connections", connector=connector))
+                if kind == "detailed_cable":
+                    menu.add_command(label="Add connection…", command=lambda: self.edit_definition(index, add=True))
+                self.view_menu(menu, index)
+            if kind == "detailed_cable" and field and field.startswith("detail_image:"):
+                identifier = field.split(":")[1]
+                end = detailed_connectors(self.sections, index).get(identifier)
+                if end:
+                    label = "Manage image…" if end.get("detailed_images") else "Add image…"
+                    menu.add_command(label=label, command=lambda: self.manage_images(index, connector=identifier))
             if kind in SECTION_FIELDS:
                 y = self.canvas_point(event)[1]
                 menu.add_command(label=f"Edit {SECTION_NAMES[kind].lower()}…",
@@ -554,8 +582,18 @@ class CableEditor(ttk.Frame):
                 if kind == "notes":
                     menu.add_command(label="Rename notes title…",
                                      command=lambda: self.start_cell(index, None, "section:notes_title", near=y))
+                    selected = int(field.split(":")[1]) if field and field.startswith("notes_image:") else 0
+                    label = "Manage images…" if self.sections[index].get("images") else "Add image…"
+                    menu.add_command(label=label, command=lambda: self.manage_images(index, selected=selected))
             if kind == "cable":
                 self.cable_actions(menu, index, field)
+            if kind == "wire_bundles":
+                self.bundle_actions(menu, index, field)
+            if kind == "bom":
+                menu.add_command(label="Add manual item", command=lambda: self.add_bom_item(index))
+                if row is not None:
+                    menu.add_command(label="Insert item below", command=lambda: self.add_bom_item(index, row))
+                    menu.add_command(label="Remove item", command=lambda: self.remove_bom_item(index, row))
             if kind == "pinout":
                 self.active_table = index
                 menu.add_command(label="Add connection", command=lambda: self.add_connection(index, row))
@@ -569,10 +607,10 @@ class CableEditor(ttk.Frame):
                 if self.sections[index]["connections"]:
                     menu.add_command(label="Group connections by wire bundle",
                                      command=lambda: self.group_connections(index))
-            menu.add_command(label="Move section up", state="normal" if index else "disabled",
+            menu.add_command(label="Move section up", state="normal" if self.adjacent_section(index, -1) is not None else "disabled",
                              command=lambda: self.move_section(index, -1))
             menu.add_command(label="Move section down",
-                             state="normal" if index < len(self.sections) - 1 else "disabled",
+                             state="normal" if self.adjacent_section(index, 1) is not None else "disabled",
                              command=lambda: self.move_section(index, 1))
             menu.add_command(label="Remove section…", command=lambda: self.remove_section(index))
         else:
@@ -583,13 +621,129 @@ class CableEditor(ttk.Frame):
         finally:
             menu.grab_release()
 
+    def view_menu(self, menu, index):
+        views = tk.Menu(menu, tearoff=False)
+        for kind, label in (("cable", "Assembly overview"), ("wire_bundles", "Wire bundles"),
+                            ("detailed_cable", "Detailed cable diagram"),
+                            ("pinout", "Pinout table")):
+            target = source_index(self.sections, index, kind)
+            if kind == "detailed_cable" and self.sections[index]["type"] == "cable":
+                target = next((i for i, s in enumerate(self.sections) if s["type"] == kind
+                               and source_index(self.sections, i, "cable") == index), None)
+            if target is None:
+                views.add_command(label=f"Show {label.lower()}",
+                                  command=lambda k=kind: self.add_section(k, after=index))
+            else:
+                visible = not self.sections[target].get("hidden")
+                views.add_command(label=f"{'Hide' if visible else 'Show'} {label.lower()}",
+                                  command=lambda i=target: self.toggle_view(i))
+        menu.add_cascade(label="Diagram views", menu=views)
+
+    def toggle_view(self, index):
+        self.commit_cell()
+        section = self.sections[index]
+        if section["type"] == "detailed_cable":
+            # Detailed sections are views only. Their records stay with the source.
+            del self.sections[index]
+        elif not section.pop("hidden", False):
+            section["hidden"] = True
+        self.active_table = None
+        self.redraw()
+
+    def edit_definition(self, index, focus="connections", connector=None, add=False):
+        """Edit the same records used by the overview, pinout, diagrams and BOM."""
+        from cable_definition import edit_definition
+        self.commit_cell()
+        cable_index = source_index(self.sections, index, "cable")
+        table_index = source_index(self.sections, index, "pinout")
+        cable = (self.sections[cable_index] if cable_index is not None else
+                 dict(new_section("cable", bundle_id=next_bundle_id(self.sections)), hidden=True))
+        table = (self.sections[table_index] if table_index is not None else
+                 dict(new_section("pinout"), hidden=True))
+        owned = set(bundle_lookup([cable]))
+        others = set(bundle_lookup(self.sections)) - owned
+        result = edit_definition(self.root, cable, table, others, focus=focus, connector=connector, add=add)
+        if result is None:
+            return
+        edited, pinout = result
+        sections = self.sections.copy()
+        for position, record in ((cable_index, edited), (table_index, pinout)):
+            if position is None:
+                sections.append(record)
+            else:
+                sections[position] = record
+        removed = owned - set(bundle_lookup([edited]))
+        if removed:
+            affected = [i for i, s in enumerate(sections) if s["type"] == "pinout" and s is not pinout
+                        and any(row["bundle"] in removed for row in s["connections"])]
+            if affected and not centered_native(self.root, messagebox.askyesno, "Remove bundles",
+                    "Other pinout tables use these bundles. Unassign their affected connections?"):
+                return
+            for i in affected:
+                sections[i] = dict(sections[i], connections=[
+                    dict(row, bundle="") if row["bundle"] in removed else row
+                    for row in sections[i]["connections"]])
+        try:
+            checked = parse_project({"version": 3, "page": self.project["page"], "sections": sections})
+        except ValueError as error:
+            centered_native(self.root, messagebox.showerror, "Cannot update cable", str(error))
+            return
+        self.project = checked
+        self.active_table = None
+        self.redraw()
+
+    def manage_images(self, index, connector=None, selected=0):
+        from image_dialog import edit_images
+        owner = self.sections[index]
+        field = "images"
+        if owner["type"] == "detailed_cable":
+            field = "detailed_images"
+            owner = detailed_connectors(self.sections, index).get(connector)
+            if owner is None:
+                self.notify(f"Use Edit cable to define connector {connector} first.")
+                return
+        elif connector is not None:
+            owner = next(end for end in owner["ends"] if end["id"] == connector)
+        images = edit_images(self.root, owner.get(field, []), connector=connector is not None,
+                             selected=selected)
+        if images is None or images == owner.get(field, []):
+            return
+        if images:
+            owner[field] = images
+        else:
+            owner.pop(field, None)
+        self.redraw()
+
+    def bundle_actions(self, menu, index, field):
+        owner = source_index(self.sections, index, "cable")
+        if field and field.startswith("bundle:"):
+            name = field.split(":")[1]
+            owner = next(i for i, section in enumerate(self.sections)
+                         if any(b["id"] == name for b in section.get("bundles", [])))
+            menu.add_command(label=f"Change wire bundle {name} routing…",
+                             command=lambda: self.edit_bundle(owner, name))
+            menu.add_command(label=f"Remove wire bundle {name}",
+                             command=lambda: self.remove_cable_component(owner, "bundle", name))
+        menu.add_command(label="Edit bundles…", command=lambda: self.edit_definition(
+            index if owner is None else owner, focus="bundles"))
+        if owner is not None:
+            cable = self.sections[owner]
+            if len(cable["ends"]) + len(cable["nodes"]) >= 2:
+                menu.add_command(label="Add wire bundle…", command=lambda: self.edit_bundle(owner))
+
     def cable_actions(self, menu, index, field):
         kind, _, identifier = (field or "").partition(":")
+        if kind == "end_image":
+            kind = "end"
         identifier = identifier.split(":")[0]
         start = identifier if kind in ("end", "node") else None
         menu.add_command(label="Add connector", command=lambda: self.add_cable_point(index, "end"))
         menu.add_command(label="Add node", command=lambda: self.add_cable_point(index, "node"))
         section = self.sections[index]
+        if kind == "end":
+            end = next(end for end in section["ends"] if end["id"] == identifier)
+            label = "Manage image…" if end.get("images") else "Add image…"
+            menu.add_command(label=label, command=lambda: self.manage_images(index, connector=identifier))
         if len(section["ends"]) + len(section["nodes"]) >= 2:
             menu.add_command(label="Add wire bundle…", command=lambda: self.edit_bundle(index, start=start))
         if start:
@@ -738,10 +892,22 @@ class CableEditor(ttk.Frame):
     def add_section(self, kind, after=None):
         self.commit_cell()
         index = len(self.sections) if after is None else after + 1
-        if kind == "cable":
+        hidden = next((i for i, s in enumerate(self.sections)
+                       if s["type"] == kind and s.get("hidden")), None)
+        if hidden is not None:
+            section = self.sections.pop(hidden)
+            section.pop("hidden")
+            # Preserve source order when several definitions of one kind coexist.
+            if any(s["type"] == kind for s in self.sections):
+                index = hidden
+            elif hidden < index:
+                index -= 1
+        elif kind == "cable":
             section = new_section(kind, bundle_id=next_bundle_id(self.sections))
         else:
             section = new_section(kind)
+        if kind == "title":
+            section["created"] = self.created
         self.sections.insert(index, section)
         self.active_table = index if kind == "pinout" else None
         self.redraw()
@@ -753,9 +919,19 @@ class CableEditor(ttk.Frame):
         if bounds:
             self.reveal(bounds[1], bounds[1] + 35)
 
+    def adjacent_section(self, index, direction):
+        target = index + direction
+        while 0 <= target < len(self.sections):
+            if not self.sections[target].get("hidden"):
+                return target
+            target += direction
+        return None
+
     def move_section(self, index, direction):
         self.commit_cell()
-        target = index + direction
+        target = self.adjacent_section(index, direction)
+        if target is None:
+            return
         self.sections.insert(target, self.sections.pop(index))
         self.active_table = target if self.sections[target]["type"] == "pinout" else None
         self.redraw()
@@ -763,19 +939,46 @@ class CableEditor(ttk.Frame):
 
     def remove_section(self, index):
         self.commit_cell()
-        label = SECTION_NAMES[self.sections[index]["type"]]
-        bundles = self.sections[index].get("bundles", [])
-        if self.prepare_removal("Remove section", f"Remove this {label.lower()}?", bundles):
-            del self.sections[index]
-            self.active_table = None
-            self.redraw()
+        section = self.sections[index]
+        kind = section["type"]
+        label = SECTION_NAMES[kind].lower()
+        keep_data = kind in ("cable", "pinout", "wire_bundles")
+        question = f"Remove this {label}?"
+        if keep_data:
+            question += " The cable data will stay in this drawing. Add the section again to show it."
+        if not centered_native(self.root, messagebox.askyesno, "Remove section", question):
+            return
+        if keep_data:
+            return self.toggle_view(index)
+        del self.sections[index]
+        self.active_table = None
+        self.redraw()
+
+    def add_bom_item(self, index, after=None):
+        self.commit_cell()
+        items = self.sections[index]["items"]
+        row = len(items) if after is None else after + 1
+        items.insert(row, dict.fromkeys(BOM_FIELDS, ""))
+        self.redraw()
+        self.start_cell(index, row, "description")
+
+    def remove_bom_item(self, index, row):
+        self.commit_cell()
+        del self.sections[index]["items"][row]
+        self.redraw()
 
     def add_connection(self, index=None, after=None, *, count=1):
         self.commit_cell()
         if index is None:
             index = self.active_table
         if index is None:
-            index = next((pos for pos, section in enumerate(self.sections) if section["type"] == "pinout"), None)
+            index = next((pos for pos, section in enumerate(self.sections)
+                          if section["type"] == "pinout" and not section.get("hidden")), None)
+        if index is None:
+            diagram = next((i for i, s in enumerate(self.sections) if s["type"] == "detailed_cable"), None)
+            if diagram is not None:
+                self.edit_definition(diagram, add=True)
+                return
         if index is None:
             index = self.add_section("pinout")
         connections = self.sections[index]["connections"]
@@ -836,6 +1039,11 @@ class CableEditor(ttk.Frame):
             if not isinstance(candidate, dict) or candidate.get("version") != 3:
                 raise ValueError("Expected a version 3 project.")
             project = parse_project(candidate)
+            # Older drawings can contain title blocks created on different days.
+            dates = {s["created"] for s in self.sections if s["type"] == "title"}
+            dates.add(self.created)
+            if any(s["created"] not in dates for s in project["sections"] if s["type"] == "title"):
+                raise ValueError("The drawing creation date is read-only.")
             if {"version": 3, **project} != candidate:
                 raise ValueError("Unexpected or missing fields. Start with the output of get.")
             previous = self.project
@@ -858,7 +1066,17 @@ class CableEditor(ttk.Frame):
         self.page_choice.set(f"{page['size']} {page['orientation'].title()}")
 
     def load(self, project, path=None):
+        # Drawings saved before the split included the bundle table in the overview.
+        # A hidden table records an intentional removal and must stay hidden.
+        sections = project["sections"]
+        if path and not any(s["type"] == "wire_bundles" for s in sections):
+            for i, section in enumerate(sections):
+                if section["type"] == "cable" and not section.get("hidden") and section["bundles"]:
+                    sections.insert(i + 1, new_section("wire_bundles"))
+                    break
         self.document_id = secrets.token_hex(16)
+        self.created = next((s["created"] for s in project["sections"] if s["type"] == "title"),
+                            date.today().isoformat())
         try:
             self.file_time = path.stat().st_mtime_ns if path else None
         except OSError:
@@ -925,13 +1143,13 @@ class CableEditor(ttk.Frame):
     def export(self):
         self.commit_cell()
         chosen = centered_native(
-            self.root, filedialog.asksaveasfilename, title="Export cable drawing", defaultextension=".svg",
-            initialfile=f"{self.path.stem}.svg" if self.path else "cable-drawing.svg",
-            filetypes=[("SVG drawing", "*.svg")],
+            self.root, filedialog.asksaveasfilename, title="Export cable drawing", defaultextension=".pdf",
+            initialfile=f"{self.path.stem}.pdf" if self.path else "cable-drawing.pdf",
+            filetypes=[("PDF document", "*.pdf")],
         )
         if chosen:
             try:
-                export_svg(chosen, self.project)
+                export_pdf(chosen, self.project)
             except (OSError, ValueError) as error:
                 centered_native(self.root, messagebox.showerror, "Export failed", str(error))
             else:
